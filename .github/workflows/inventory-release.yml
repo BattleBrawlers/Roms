@@ -1,0 +1,93 @@
+name: Inventory release package
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/inventory-release.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download and verify package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download Allroms --repo "$GITHUB_REPOSITORY" --pattern 'Pokem.onl.zip' --dir "$RUNNER_TEMP"
+          echo "e138532d1347029410cbcb4dd5e832ca67ea99356f488574f52f94d63197c21b  $RUNNER_TEMP/Pokem.onl.zip" | sha256sum --check
+      - name: Inspect archive without executing or extracting payloads
+        run: |
+          mkdir -p report
+          python3 - <<'PY'
+          import os, zipfile, hashlib, json, csv, stat, pathlib, collections, re
+          p = pathlib.Path(os.environ['RUNNER_TEMP']) / 'Pokem.onl.zip'
+          def safe_text(b):
+              return b.decode('ascii', errors='replace').strip('\x00 ')
+          def describe(h, name):
+              ext=pathlib.PurePosixPath(name).suffix.lower()
+              out={'extension':ext,'format':'unidentified','header_status':'unverified'}
+              if h[:4] in (b'PK\x03\x04', b'PK\x05\x06'):
+                  out.update(format='ZIP',header_status='magic matched')
+              elif h[:6]==b'7z\xbc\xaf\x27\x1c':
+                  out.update(format='7z',header_status='magic matched')
+              elif h[:7]==b'Rar!\x1a\x07\x00' or h[:8]==b'Rar!\x1a\x07\x01\x00':
+                  out.update(format='RAR',header_status='magic matched')
+              elif h[:4] in (b'\x80\x37\x12\x40',b'\x37\x80\x40\x12',b'\x40\x12\x37\x80'):
+                  order={b'\x80\x37\x12\x40':'big endian',b'\x37\x80\x40\x12':'byte swapped',b'\x40\x12\x37\x80':'word swapped'}[h[:4]]
+                  b=h if order=='big endian' else (b''.join(h[i:i+2][::-1] for i in range(0,len(h),2)) if order=='byte swapped' else b''.join(h[i:i+4][::-1] for i in range(0,len(h),4)))
+                  out.update(format='N64 ROM',header_status='magic matched',byte_order=order,title=safe_text(b[32:52]),game_code=safe_text(b[59:63]))
+              elif len(h)>=192 and h[0xb2]==0x96 and ext=='.gba':
+                  out.update(format='GBA ROM candidate',header_status='fixed header byte matched',title=safe_text(h[0xa0:0xac]),game_code=safe_text(h[0xac:0xb0]),header_checksum_ok=((-(sum(h[0xa0:0xbd])+0x19))&255)==h[0xbd])
+              elif len(h)>=512 and ext=='.nds' and re.fullmatch(b'[A-Z0-9]{4}',h[12:16]):
+                  out.update(format='Nintendo DS ROM candidate',header_status='game code plausible; logo/CRC not verified',title=safe_text(h[:12]),game_code=safe_text(h[12:16]))
+              elif len(h)>=32 and h[0x1c:0x20]==b'\xc2\x33\x9f\x3d':
+                  out.update(format='GameCube disc',header_status='magic matched',game_code=safe_text(h[:6]))
+              elif h[:4] in (b'\x7fELF',b'MZ\x90\x00') or h[:2]==b'MZ':
+                  out.update(format='executable candidate',header_status='magic matched')
+              elif h[:8]==b'\x89PNG\r\n\x1a\n':
+                  out.update(format='PNG',header_status='magic matched')
+              return out
+          rows=[]
+          with zipfile.ZipFile(p) as z:
+              infos=z.infolist()
+              total=sum(i.file_size for i in infos)
+              counts=collections.Counter(i.filename for i in infos)
+              if len(infos)>10000 or total>5*1024**3:
+                  raise RuntimeError('Archive exceeds inventory safety limit')
+              for n,i in enumerate(infos,1):
+                  mode=(i.external_attr>>16)&0xffff
+                  norm=i.filename.replace('\\','/')
+                  flags=[]
+                  if norm.startswith('/') or re.match(r'^[A-Za-z]:',norm) or '..' in norm.split('/'): flags.append('unsafe-path')
+                  if stat.S_ISLNK(mode): flags.append('symlink')
+                  if counts[i.filename]>1: flags.append('duplicate-path')
+                  if i.flag_bits&1: flags.append('encrypted')
+                  if i.file_size>1024**3: flags.append('entry-over-1GiB')
+                  if i.file_size>10*1024**2 and i.file_size/max(1,i.compress_size)>1000: flags.append('high-compression-ratio')
+                  if pathlib.PurePosixPath(norm).suffix.lower() in {'.exe','.dll','.sh','.bat','.cmd','.ps1','.msi','.js','.py','.jar','.wasm'}: flags.append('executable-or-script-extension')
+                  r={'id':f'R{n:04d}','path':i.filename,'size':i.file_size,'compressed_size':i.compress_size,'crc32':f'{i.CRC:08x}','compression':i.compress_type,'flags':flags,'sha256':None,'origin_license':'not verified'}
+                  if i.is_dir(): r.update(format='directory',status='directory')
+                  elif set(flags)&{'unsafe-path','symlink','encrypted','entry-over-1GiB','high-compression-ratio'}: r.update(status='skipped for safety',format='unidentified')
+                  else:
+                      try:
+                          with z.open(i) as f:
+                              h=f.read(512); digest=hashlib.sha256(h)
+                              while chunk:=f.read(1024*1024): digest.update(chunk)
+                          r.update(describe(h,i.filename),sha256=digest.hexdigest(),status='streamed and CRC verified')
+                      except Exception as e: r.update(status='read failed',error=type(e).__name__)
+                  rows.append(r)
+          report={'archive':p.name,'archive_sha256':'e138532d1347029410cbcb4dd5e832ca67ea99356f488574f52f94d63197c21b','entries':len(rows),'total_uncompressed_bytes':total,'formats':dict(collections.Counter(r.get('format','unidentified') for r in rows)),'entries_detail':rows}
+          pathlib.Path('report/inventory.json').write_text(json.dumps(report,indent=2,ensure_ascii=False))
+          fields=sorted(set().union(*(r.keys() for r in rows)))
+          with open('report/inventory.csv','w',newline='',encoding='utf-8') as f:
+              w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(rows)
+          print(json.dumps(report,indent=2,ensure_ascii=True))
+          PY
+      - name: Upload metadata only
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-inventory
+          path: report/
+          if-no-files-found: error
