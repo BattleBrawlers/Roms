@@ -1,0 +1,132 @@
+name: Validate updated HGSS materials and camera
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/validate-render022.yml']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify decoder and extract local test ROM
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/decoder" report
+          base64 -d validation/decoder021.b64 > "$RUNNER_TEMP/decoder.zip"
+          echo "4e0165df1fd4fa690f6350b73dd43813816b14b7356bcda8468590ca79a1618d  $RUNNER_TEMP/decoder.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/decoder.zip" -d "$RUNNER_TEMP/decoder"
+          python3 - <<'PY'
+          import os,pathlib,hashlib
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'decoder'
+          p=d/'pipeline.js'
+          p.write_text(p.read_text().replace("tag(h)==='NARC'&&u16(h,4)===0xfeff","tag(h)==='NARC'&&[0xfeff,0xfffe].includes(u16(h,4))"))
+          p=d/'graphics.js'
+          p.write_text(p.read_text().replace("u16(b,4)===0xfeff,'Byte order Nitro","(u16(b,4)===0xfeff||(expected==='NARC'&&u16(b,4)===0xfffe)),'Byte order Nitro").replace('count<=10000&&12+count*8','count<=65535&&12+count*8'))
+          p=d/'scene3d.js'
+          p.write_text(p.read_text().replace('(z*.8+p.y*.6)/scale/4.','-(z*.8+p.y*.6)/scale/4.'))
+          assert hashlib.sha256(p.read_bytes()).hexdigest()=='fd855f9b11e76d4335fc9a2822b08a94456adb7e6dcca3b6ca6cfd64fef00a60'
+          for name,expected in [('pipeline.js','36782bf1e1cb007f9370cc60fff78f3992627fb81e3149e2d06119b818282aa1'),('graphics.js','7dc0017ad7a80bf4f62e31fa4005bda15ff3f3826d257a2ce5b7670ff3da1b7b')]:
+              assert hashlib.sha256((d/name).read_bytes()).hexdigest()==expected
+          PY
+          base64 -d validation/decoder022.b64 > "$RUNNER_TEMP/patch022.zip"
+          echo "19b428fbe0b3c7f7f19fecdc9974183e7fd996d7f63e86dd3dfb3f68fdd243f3  $RUNNER_TEMP/patch022.zip" | sha256sum -c -
+          unzip -oq "$RUNNER_TEMP/patch022.zip" -d "$RUNNER_TEMP/decoder"
+          gh release download Allroms --repo "$GITHUB_REPOSITORY" --pattern 'Pokem.onl.zip' --dir "$RUNNER_TEMP"
+          echo "e138532d1347029410cbcb4dd5e832ca67ea99356f488574f52f94d63197c21b  $RUNNER_TEMP/Pokem.onl.zip" | sha256sum -c -
+          python3 - <<'PY'
+          import os, zipfile, pathlib, io, shutil
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])
+          with zipfile.ZipFile(p/'Pokem.onl.zip') as z:
+              f=next(n for n in z.namelist() if 'heartgold' in n.lower() and n.lower().endswith('.zip'))
+              with zipfile.ZipFile(io.BytesIO(z.read(f))) as inner:
+                  n=next(n for n in inner.namelist() if n.lower().endswith('.nds'))
+                  with inner.open(n) as a, (p/'heartgold.nds').open('wb') as b:shutil.copyfileobj(a,b)
+          PY
+      - name: Test exact distributed decoder with original world
+        run: |
+          cd "$RUNNER_TEMP/decoder"
+          node --input-type=module <<'JS'
+          import {openAsBlob,writeFileSync} from 'node:fs';
+          import {join} from 'node:path';
+          import {createLibrary,parseMatrix} from './pipeline.js';
+          import {loadIntegrated} from './integrated.js';
+          import {chooseStart,spawnInCell} from './rom-session.js';
+          const report={code:'IPKE',checks:[],errors:[]};
+          try{
+            const b=await openAsBlob(join(process.env.RUNNER_TEMP,'heartgold.nds'));
+            const lib=await createLibrary(b,'IPKE');
+            const mat=await lib.archive('a/0/4/1');
+            const matrix=parseMatrix(await mat.get(0));const plan=chooseStart(matrix);
+            report.start=plan;
+            for(const header of [60,67]){
+              const i=matrix.headers.findIndex((h,i)=>h===header&&matrix.land[i]!==65535);
+              if(i<0){report.errors.push({header,error:'header not found'});continue}
+              const p={x:i%matrix.width,y:Math.floor(i/matrix.width),header,target:null};
+              try{
+                const s=await loadIntegrated(lib,0,p.x,p.y,header);
+                const warnings=s.warnings.slice(0,40);
+                const row={header,cell:[p.x,p.y],meshes:s.meshes.length,triangles:s.triangles,textured:s.meshes.filter(x=>x.image).length,renderedBlocks:s.cells.filter(c=>c.rendered).length,warnings};
+                try{const a=spawnInCell(s,p);row.spawn={x:a.x,z:a.z,y:a.y,header:a.header}}catch(e){row.spawnError=e.message}
+                report.checks.push(row);
+              }catch(e){report.errors.push({header,error:e.message})}
+            }
+          }catch(e){report.errors.push({error:e.message,stack:e.stack?.slice(0,1500)})}
+          writeFileSync(join(process.env.GITHUB_WORKSPACE,'report','primary-world.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
+          JS
+      - name: Render actual world in runner Chrome (metadata only)
+        run: |
+          cd "$RUNNER_TEMP/decoder"
+          cp "$RUNNER_TEMP/heartgold.nds" ./test.nds
+          cat > probe.html <<'HTML'
+          <!doctype html><meta charset="utf-8"><canvas id="game" width="720" height="480" tabindex="0"></canvas><pre id="result"></pre><script type="module" src="probe.js"></script>
+          HTML
+          cat > probe.js <<'JS'
+          import {createLibrary,parseMatrix} from './pipeline.js';
+          import {loadIntegrated} from './integrated.js';
+          import {chooseStart,spawnInCell} from './rom-session.js';
+          import {showScene} from './scene3d.js';
+          import {terrainAt} from './navigation.js';
+          const result=document.getElementById('result');
+          try{
+            const blob=await(await fetch('test.nds')).blob(),lib=await createLibrary(blob,'IPKE'),matrix=parseMatrix(await(await lib.archive('a/0/4/1')).get(0)),plan=chooseStart(matrix);
+            const scene=await loadIntegrated(lib,0,plan.x,plan.y,60),a=spawnInCell(scene,plan),c=document.getElementById('game');
+            const handle=showScene(c,scene,{initialAvatar:a,requireAvatar:true});
+            const gl=c.getContext('webgl2'),p=new Uint8Array(c.width*c.height*4);
+            gl.readPixels(0,0,c.width,c.height,gl.RGBA,gl.UNSIGNED_BYTE,p);
+            const colors=new Set();let other=0;const bg=[46,59,74];
+            for(let i=0;i<p.length;i+=4){colors.add((p[i]<<16)|(p[i+1]<<8)|p[i+2]);if(Math.abs(p[i]-bg[0])+Math.abs(p[i+1]-bg[1])+Math.abs(p[i+2]-bg[2])>5)other++}
+            const steps=[['w',0,-1],['a',-1,0],['s',0,1],['d',1,0]];
+            let moved=false;
+            for(const [k,dx,dz] of steps){const n=terrainAt(scene,a.x+dx,a.z+dz);if(!n||Math.abs(n.y-a.y)>16)continue;handle.step(k);const after=handle.position();moved=after.x!==a.x||after.z!==a.z;if(moved)break}
+            result.textContent=JSON.stringify({ok:colors.size>20&&other>1000&&moved,renderer:gl.getParameter(gl.RENDERER),uniqueRGB:colors.size,nonBackgroundPixels:other,totalPixels:c.width*c.height,moved,glError:gl.getError(),header:60});handle();
+          }catch(e){result.textContent=JSON.stringify({ok:false,error:e.message,stack:e.stack?.slice(0,1200)})}
+          JS
+          python3 -m http.server 8765 --bind 127.0.0.1 > "$RUNNER_TEMP/world-probe-http.log" 2>&1 &
+          SERVER=$!
+          trap 'kill $SERVER || true' EXIT
+          npm install --prefix "$RUNNER_TEMP/browser-probe" --no-save playwright
+          cat > "$RUNNER_TEMP/browser-probe/probe.mjs" <<'JS'
+          import {chromium} from 'playwright';
+          import {writeFileSync} from 'node:fs';
+          import {join} from 'node:path';
+          const errors=[];let browser,report;
+          try{
+            browser=await chromium.launch({executablePath:'/usr/bin/google-chrome',headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+            const page=await browser.newPage({viewport:{width:800,height:600}});page.on('pageerror',e=>errors.push(e.message));await page.goto('http://127.0.0.1:8765/probe.html');await page.waitForFunction(()=>document.querySelector('#result').textContent.length>0,{timeout:120000});
+            report=JSON.parse(await page.locator('#result').textContent());
+          }catch(e){report={ok:false,error:e.message}}
+          finally{if(browser)await browser.close();report.pageErrors=errors;writeFileSync(join(process.env.GITHUB_WORKSPACE,'report','webgl-probe.json'),JSON.stringify(report,null,2));console.log(report)}
+          JS
+          node "$RUNNER_TEMP/browser-probe/probe.mjs"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: render022-validation
+          path: report/
