@@ -1,0 +1,71 @@
+name: Validate primary HGSS world pipeline
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/validate-primary-world.yml']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify decoder and extract local test ROM
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/decoder" report
+          base64 -d validation/decoder021.b64 > "$RUNNER_TEMP/decoder.zip"
+          echo "4e0165df1fd4fa690f6350b73dd43813816b14b7356bcda8468590ca79a1618d  $RUNNER_TEMP/decoder.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/decoder.zip" -d "$RUNNER_TEMP/decoder"
+          gh release download Allroms --repo "$GITHUB_REPOSITORY" --pattern 'Pokem.onl.zip' --dir "$RUNNER_TEMP"
+          echo "e138532d1347029410cbcb4dd5e832ca67ea99356f488574f52f94d63197c21b  $RUNNER_TEMP/Pokem.onl.zip" | sha256sum -c -
+          python3 - <<'PY'
+          import os, zipfile, pathlib, io, shutil
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])
+          with zipfile.ZipFile(p/'Pokem.onl.zip') as z:
+              f=next(n for n in z.namelist() if 'heartgold' in n.lower() and n.lower().endswith('.zip'))
+              with zipfile.ZipFile(io.BytesIO(z.read(f))) as inner:
+                  n=next(n for n in inner.namelist() if n.lower().endswith('.nds'))
+                  with inner.open(n) as a, (p/'heartgold.nds').open('wb') as b:shutil.copyfileobj(a,b)
+          PY
+      - name: Test exact distributed decoder with original world
+        run: |
+          cd "$RUNNER_TEMP/decoder"
+          node --input-type=module <<'JS'
+          import {openAsBlob,writeFileSync} from 'node:fs';
+          import {join} from 'node:path';
+          import {createLibrary,parseMatrix} from './pipeline.js';
+          import {loadIntegrated} from './integrated.js';
+          import {chooseStart,spawnInCell} from './rom-session.js';
+          const report={code:'IPKE',checks:[],errors:[]};
+          try{
+            const b=await openAsBlob(join(process.env.RUNNER_TEMP,'heartgold.nds'));
+            const lib=await createLibrary(b,'IPKE');
+            const mat=await lib.archive('a/0/4/1');
+            const matrix=parseMatrix(await mat.get(0));const plan=chooseStart(matrix);
+            report.start=plan;
+            for(const header of [60,67]){
+              const i=matrix.headers.findIndex((h,i)=>h===header&&matrix.land[i]!==65535);
+              if(i<0){report.errors.push({header,error:'header not found'});continue}
+              const p={x:i%matrix.width,y:Math.floor(i/matrix.width),header,target:null};
+              try{
+                const s=await loadIntegrated(lib,0,p.x,p.y,header);
+                const warnings=s.warnings.slice(0,40);
+                const row={header,cell:[p.x,p.y],meshes:s.meshes.length,triangles:s.triangles,textured:s.meshes.filter(x=>x.image).length,renderedBlocks:s.cells.filter(c=>c.rendered).length,warnings};
+                try{const a=spawnInCell(s,p);row.spawn={x:a.x,z:a.z,y:a.y,header:a.header}}catch(e){row.spawnError=e.message}
+                report.checks.push(row);
+              }catch(e){report.errors.push({header,error:e.message})}
+            }
+          }catch(e){report.errors.push({error:e.message,stack:e.stack?.slice(0,1500)})}
+          writeFileSync(join(process.env.GITHUB_WORKSPACE,'report','primary-world.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
+          JS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: primary-world-validation
+          path: report/
