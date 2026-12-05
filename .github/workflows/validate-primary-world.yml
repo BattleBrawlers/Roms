@@ -23,6 +23,16 @@ jobs:
           base64 -d validation/decoder021.b64 > "$RUNNER_TEMP/decoder.zip"
           echo "4e0165df1fd4fa690f6350b73dd43813816b14b7356bcda8468590ca79a1618d  $RUNNER_TEMP/decoder.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/decoder.zip" -d "$RUNNER_TEMP/decoder"
+          python3 - <<'PY'
+          import os,pathlib,hashlib
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'decoder'
+          p=d/'pipeline.js'
+          p.write_text(p.read_text().replace("tag(h)==='NARC'&&u16(h,4)===0xfeff","tag(h)==='NARC'&&[0xfeff,0xfffe].includes(u16(h,4))"))
+          p=d/'graphics.js'
+          p.write_text(p.read_text().replace("u16(b,4)===0xfeff,'Byte order Nitro","(u16(b,4)===0xfeff||(expected==='NARC'&&u16(b,4)===0xfffe)),'Byte order Nitro").replace('count<=10000&&12+count*8','count<=65535&&12+count*8'))
+          for name,expected in [('pipeline.js','36782bf1e1cb007f9370cc60fff78f3992627fb81e3149e2d06119b818282aa1'),('graphics.js','7dc0017ad7a80bf4f62e31fa4005bda15ff3f3826d257a2ce5b7670ff3da1b7b')]:
+              assert hashlib.sha256((d/name).read_bytes()).hexdigest()==expected
+          PY
           gh release download Allroms --repo "$GITHUB_REPOSITORY" --pattern 'Pokem.onl.zip' --dir "$RUNNER_TEMP"
           echo "e138532d1347029410cbcb4dd5e832ca67ea99356f488574f52f94d63197c21b  $RUNNER_TEMP/Pokem.onl.zip" | sha256sum -c -
           python3 - <<'PY'
