@@ -1,0 +1,26 @@
+name: Import Agent Kit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/import-agent-kit.yml']
+permissions:
+  contents: read
+jobs:
+  import-kit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p kit
+          gh release download Allroms --repo "${GITHUB_REPOSITORY}" --pattern 'pokem-onl-agent-kit-v1.1.zip' --dir kit
+          echo '5c3a681cbfed82464441ff3af4bc98a568d3c2ee24c67e86e88204cdb9988a23  kit/pokem-onl-agent-kit-v1.1.zip' | sha256sum --check
+          unzip -l kit/pokem-onl-agent-kit-v1.1.zip
+      - name: Upload Agent Kit
+        uses: actions/upload-artifact@v4
+        with:
+          name: pokem-onl-agent-kit-v1.1
+          path: kit/pokem-onl-agent-kit-v1.1.zip
+          if-no-files-found: error
