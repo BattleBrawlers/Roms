@@ -57,6 +57,29 @@ jobs:
                           for _ in range((a>>4)+3):o.append(o[-(((a&15)<<8)+c+1)])
                       else:o.append(b[p]);p+=1
               return bytes(o[:size])
+          def blz(a):
+              for trailing in range(0,33,4):
+                  e=len(a)-trailing
+                  if e<8:continue
+                  w=U(a,e-8);header=w>>24;length=w&0xffffff;extra=U(a,e-4)
+                  if not (8<=header<=11 and header<=length<=e and 0<extra<=16777216-e):continue
+                  try:
+                      start=e-length;src=e-header;dst=e+extra;out=bytearray(dst);out[:start]=a[:start]
+                      while dst>start:
+                          src-=1;flags=a[src]
+                          for k in range(8):
+                              if dst==start:break
+                              if flags&(128>>k):
+                                  hi=a[src-1];lo=a[src-2];src-=2
+                                  n=(hi>>4)+3;dist=((hi&15)<<8|lo)+3
+                                  assert dst-n>=start and dst-1+dist<len(out)
+                                  for _ in range(n):dst-=1;out[dst]=out[dst+dist]
+                              else:
+                                  src-=1;dst-=1;out[dst]=a[src]
+                              assert src>=start
+                      return bytes(out)+a[e:]
+                  except Exception:continue
+              return a
           result={}
           with zipfile.ZipFile(pathlib.Path(os.environ['RUNNER_TEMP'])/'Pokem.onl.zip') as z:
               import io
@@ -67,7 +90,7 @@ jobs:
                           if not q.lower().endswith('.nds'):continue
                           b=n.read(q);code=b[12:16].decode();get=fs(b)
                           if code=='IPKE':
-                              a=b[U(b,32):U(b,32)+U(b,44)];base=1010656;mat=narc(get('a/0/4/1'));areas=narc(get('a/0/4/2'));lands=narc(get('a/0/6/5'));events=narc(get('a/0/3/2'));tex=narc(get('a/0/4/4'));build=narc(get('a/0/7/0'))
+                              raw=b[U(b,32):U(b,32)+U(b,44)];a=blz(raw);base=1010656;assert len(a)>=base+12960, (len(raw),len(a));mat=narc(get('a/0/4/1'));areas=narc(get('a/0/4/2'));lands=narc(get('a/0/6/5'));events=narc(get('a/0/3/2'));tex=narc(get('a/0/4/4'));build=narc(get('a/0/7/0'))
                               h=[a[base+i*24:base+(i+1)*24] for i in range(540)]
                               valid=sum(1000<=H(x,12)<1300 and 1000<=H(x,14)<1300 and H(x,4)<len(mat) and x[1]<len(areas) and H(x,16)<len(events) for x in h)
                               m=mat[0];count=m[0]*m[1];p=5+m[4];ids=[H(m,p+2*i) for i in range(count)] if m[2] else [];p+=count*2*m[2]+count*m[3];landids=[H(m,p+2*i) for i in range(count)]
@@ -78,7 +101,7 @@ jobs:
                                       assert perm==2048 and obj%48==0 and p+mdl+bdhc<=len(v) and (not mdl or v[p:p+4]==b'BMD0') and (not bdhc or v[p+mdl:p+mdl+4]==b'BDHC')
                                       good+=1;props+=obj//48;types[str(bool(bdhc))]+=1
                                   except Exception:bad.append(i)
-                              result[code]={'header_offset':base,'header_count':540,'valid_header_rows':valid,'matrix_dimensions':[m[0],m[1]],'field_header_backlinks':sum(i<540 and H(h[i],4)==0 for i in set(ids)),'field_header_count':len(set(ids)),'land_valid':good,'land_total':len(lands),'land_invalid_indices':bad,'object_count':props,'bdhc_presence':dict(types),'areas_with_valid_banks':sum(len(x)>=8 and H(x,0)<len(build) and H(x,2)<len(tex) for x in areas),'areas_total':len(areas)}
+                              result[code]={'arm9_raw_bytes':len(raw),'arm9_decoded_bytes':len(a),'header_offset':base,'header_count':540,'valid_header_rows':valid,'matrix_dimensions':[m[0],m[1]],'field_header_backlinks':sum(i<540 and H(h[i],4)==0 for i in set(ids)),'field_header_count':len(set(ids)),'land_valid':good,'land_total':len(lands),'land_invalid_indices':bad,'object_count':props,'bdhc_presence':dict(types),'areas_with_valid_banks':sum(len(x)>=8 and H(x,0)<len(build) and H(x,2)<len(tex) for x in areas),'areas_total':len(areas)}
                           elif code=='B3RE':
                               b=get('data/data_game_us.acf');p=32+1696*12;off,sz,packed=struct.unpack_from('<3I',b,p);s=U(b,8)+off;v=b[s:s+(packed or sz)];v=lz(v) if packed else v
                               out={'outer_members':U(b,12),'member_1696_size':len(v),'declared_size':sz,'signature':v[:4].hex()}
