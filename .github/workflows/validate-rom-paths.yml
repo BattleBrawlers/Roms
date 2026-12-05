@@ -1,0 +1,77 @@
+name: Validate ROM paths (metadata only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/validate-rom-paths.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download and verify release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download Allroms --repo "$GITHUB_REPOSITORY" --pattern 'Pokem.onl.zip' --dir "$RUNNER_TEMP"
+          echo "e138532d1347029410cbcb4dd5e832ca67ea99356f488574f52f94d63197c21b  $RUNNER_TEMP/Pokem.onl.zip" | sha256sum -c -
+      - name: Validate local ROM structure
+        run: |
+          mkdir -p report
+          python3 - <<'PY'
+          import zipfile, struct, os, pathlib, tempfile, hashlib, shutil, json
+          U=lambda b,p:struct.unpack_from('<I',b,p)[0]
+          H=lambda b,p:struct.unpack_from('<H',b,p)[0]
+          paths={'IPK':['a/0/4/1','a/0/6/5','a/0/4/2','a/0/4/4','a/0/7/0','a/0/4/0','a/1/4/8','a/0/3/2','a/1/0/6','a/1/0/7'], 'IRE':['a/0/0/4','a/0/1/6','a/0/1/8','a/0/1/9','a/0/2/1','a/0/0/2','a/1/7/4','a/1/7/5'], 'CPU':['fielddata/build_model/build_model.narc','arc/bm_anime_list.narc','arc/bm_anime.narc','graphic/trainer_case.narc'],'C2S':['EFFECT/effect.bin','MESSAGE/text_e.str']}
+          rows=[]
+          def inspect(f,name):
+              f.seek(0,2);size=f.tell();f.seek(0);h=f.read(512);f.seek(0);dig=hashlib.file_digest(f,'sha256').hexdigest()
+              if name.lower().endswith('.gba'):
+                  rows.append(dict(name=name,code=h[172:176].decode('ascii','replace'),size=size,sha256=dig,header_ok=h[178]==150 and (-(sum(h[160:189])+25)&255)==h[189]));return
+              code=h[12:16].decode('ascii','replace');row=dict(name=name,code=code,size=size,sha256=dig,revision=h[30],paths={})
+              try:
+                  fnt,fs,fat,fts=[U(h,i) for i in [64,68,72,76]]
+                  assert fs<=8388608 and fts%8==0 and fts<=800000 and fat+fts<=size and fnt+fs<=size
+                  f.seek(fnt);names=f.read(fs);f.seek(fat);ft=f.read(fts);files={};visited=set()
+                  def walk(i,prefix,depth=0):
+                      assert depth<65 and i not in visited and i<H(names,6);visited.add(i);p=U(names,8*i);idx=H(names,8*i+4)
+                      while True:
+                          n=names[p];p+=1
+                          if not n:return
+                          label=names[p:p+(n&127)].decode('ascii','replace');p+=n&127
+                          if n&128:
+                              child=H(names,p)&4095;p+=2;walk(child,prefix+label+'/',depth+1)
+                          else:
+                              a,b=U(ft,idx*8),U(ft,idx*8+4);idx+=1;assert 0<=a<=b<=size;files[prefix+label]=(a,b)
+                  walk(0,'')
+                  row['nitro_count']=len(files)
+                  target=paths.get(code[:3],[])+[p for p in files if p.lower().endswith('.sdat') or (code.startswith('B3R') and p.lower().endswith('.acf'))]
+                  for p in target:
+                      if p not in files:row['paths'][p]={'present':False};continue
+                      a,b=files[p];f.seek(a);x=f.read(min(32,b-a));item={'present':True,'bytes':b-a,'magic_hex':x[:4].hex()}
+                      if x[:4]==b'NARC' and x[16:20]==b'BTAF':item['members']=H(x,24)
+                      if x[:4]==b'acf\0':item['acf_members']=U(x,12);item['table_fits']=32+12*U(x,12)<=b-a
+                      row['paths'][p]=item
+              except Exception as e:row['error']=type(e).__name__
+              rows.append(row)
+          def walkzip(z,depth=0):
+              assert depth<=2
+              for i in z.infolist():
+                  if i.is_dir() or not i.filename.lower().endswith(('.zip','.nds','.gba')):continue
+                  assert i.file_size<=536870912
+                  with z.open(i) as src, tempfile.TemporaryFile() as t:
+                      shutil.copyfileobj(src,t,1048576);t.seek(0)
+                      if i.filename.lower().endswith('.zip'):
+                          with zipfile.ZipFile(t) as nested:walkzip(nested,depth+1)
+                      else:inspect(t,i.filename)
+          with zipfile.ZipFile(pathlib.Path(os.environ['RUNNER_TEMP'])/'Pokem.onl.zip') as z:walkzip(z)
+          pathlib.Path('report/rom-path-validation.json').write_text(json.dumps({'rows':rows},indent=2,ensure_ascii=False))
+          print(json.dumps(rows,indent=2,ensure_ascii=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rom-path-validation
+          path: report/
+          if-no-files-found: error
