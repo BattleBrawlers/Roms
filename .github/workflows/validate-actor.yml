@@ -1,0 +1,164 @@
+name: Validate Guardian animation and map events
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/validate-actor.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download Allroms --repo "$GITHUB_REPOSITORY" --pattern 'Pokem.onl.zip' --dir "$RUNNER_TEMP"
+          echo "e138532d1347029410cbcb4dd5e832ca67ea99356f488574f52f94d63197c21b  $RUNNER_TEMP/Pokem.onl.zip" | sha256sum -c -
+      - name: Check selected structures without publishing game data
+        run: |
+          mkdir report
+          python3 - <<'PY'
+          import zipfile,struct,os,pathlib,collections,json
+          U=lambda b,p:struct.unpack_from('<I',b,p)[0]
+          H=lambda b,p:struct.unpack_from('<H',b,p)[0]
+          def fs(b):
+              fnt,fs,fat,fts=[U(b,i) for i in (64,68,72,76)];n=b[fnt:fnt+fs];f=b[fat:fat+fts];files={}
+              def walk(i,pre):
+                  p=U(n,8*i);idx=H(n,8*i+4)
+                  while n[p]:
+                      k=n[p];p+=1;s=n[p:p+(k&127)].decode('ascii','replace');p+=k&127
+                      if k&128:
+                          child=H(n,p)&4095;p+=2;walk(child,pre+s+'/')
+                      else:
+                          a,z=U(f,idx*8),U(f,idx*8+4);idx+=1;files[pre+s]=(a,z)
+              walk(0,'')
+              return lambda p:b[slice(*files[p])]
+          def narc(b):
+              p=H(b,12);fat=None;img=None
+              for i in range(H(b,14)):
+                  n=U(b,p+4);k=b[p:p+4]
+                  if k==b'BTAF':fat=b[p+8:p+n]
+                  if k==b'GMIF':img=b[p+8:p+n]
+                  p+=n
+              assert fat is not None and img is not None
+              return [img[U(fat,4+8*i):U(fat,8+8*i)] for i in range(H(fat,0))]
+          def lz(b):
+              if b[0]!=16:return b
+              size=U(b,0)>>8;o=bytearray();p=4
+              while len(o)<size:
+                  flags=b[p];p+=1
+                  for i in range(8):
+                      if len(o)>=size:break
+                      if flags&(128>>i):
+                          a,c=b[p:p+2];p+=2
+                          for _ in range((a>>4)+3):o.append(o[-(((a&15)<<8)+c+1)])
+                      else:o.append(b[p]);p+=1
+              return bytes(o[:size])
+          def blz(a):
+              for trailing in range(0,33,4):
+                  e=len(a)-trailing
+                  if e<8:continue
+                  w=U(a,e-8);header=w>>24;length=w&0xffffff;extra=U(a,e-4)
+                  if not (8<=header<=11 and header<=length<=e and 0<extra<=16777216-e):continue
+                  try:
+                      start=e-length;src=e-header;dst=e+extra;out=bytearray(dst);out[:start]=a[:start]
+                      while dst>start:
+                          src-=1;flags=a[src]
+                          for k in range(8):
+                              if dst==start:break
+                              if flags&(128>>k):
+                                  hi=a[src-1];lo=a[src-2];src-=2
+                                  n=(hi>>4)+3;dist=((hi&15)<<8|lo)+3
+                                  assert dst-n>=start and dst-1+dist<len(out)
+                                  for _ in range(n):dst-=1;out[dst]=out[dst+dist]
+                              else:
+                                  src-=1;dst-=1;out[dst]=a[src]
+                              assert src>=start
+                      return bytes(out)+a[e:]
+                  except Exception:continue
+              return a
+          tmp=pathlib.Path(os.environ['RUNNER_TEMP'])/'js-probe';tmp.mkdir()
+          result={}
+          with zipfile.ZipFile(pathlib.Path(os.environ['RUNNER_TEMP'])/'Pokem.onl.zip') as z:
+              import io
+              for name in z.namelist():
+                  if not name.lower().endswith('.zip') or not any(s in name.lower() for s in ['heartgold','guardian signs']):continue
+                  with zipfile.ZipFile(io.BytesIO(z.read(name))) as n:
+                      for q in n.namelist():
+                          if not q.lower().endswith('.nds'):continue
+                          b=n.read(q);code=b[12:16].decode();get=fs(b)
+                          if code=='IPKE':
+                              raw=b[U(b,32):U(b,32)+U(b,44)];a=blz(raw);base=1010656;assert len(a)>=base+12960, (len(raw),len(a));mat=narc(get('a/0/4/1'));areas=narc(get('a/0/4/2'));lands=narc(get('a/0/6/5'));events=narc(get('a/0/3/2'));tex=narc(get('a/0/4/4'));build=narc(get('a/0/7/0'))
+                              h=[a[base+i*24:base+(i+1)*24] for i in range(540)]
+                              for i,v in enumerate(lands):(tmp/f'land-{i}.bin').write_bytes(lz(v))
+                              for i,v in enumerate(events):(tmp/f'event-{i}.bin').write_bytes(lz(v))
+                              valid=sum(1000<=H(x,12)<1300 and 1000<=H(x,14)<1300 and H(x,4)<len(mat) and x[1]<len(areas) and H(x,16)<len(events) for x in h)
+                              m=mat[0];count=m[0]*m[1];p=5+m[4];ids=[H(m,p+2*i) for i in range(count)] if m[2] else [];p+=count*2*m[2]+count*m[3];landids=[H(m,p+2*i) for i in range(count)]
+                              good=0;types=collections.Counter();props=0;bad=[]
+                              for i,v in enumerate(lands):
+                                  try:
+                                      v=lz(v);perm,obj,mdl,bdhc=struct.unpack_from('<4I',v);extra=H(v,18);p=20+extra+perm+obj
+                                      assert perm==2048 and obj%48==0 and p+mdl+bdhc<=len(v) and (not mdl or v[p:p+4]==b'BMD0') and (not bdhc or v[p+mdl:p+mdl+4]==b'BDHC')
+                                      good+=1;props+=obj//48;types[str(bool(bdhc))]+=1
+                                  except Exception:bad.append(i)
+                              result[code]={'arm9_raw_bytes':len(raw),'arm9_decoded_bytes':len(a),'header_offset':base,'header_count':540,'valid_header_rows':valid,'matrix_dimensions':[m[0],m[1]],'field_header_backlinks':sum(i<540 and H(h[i],4)==0 for i in set(ids)),'field_header_count':len(set(ids)),'land_valid':good,'land_total':len(lands),'land_invalid_indices':bad,'object_count':props,'bdhc_presence':dict(types),'areas_with_valid_banks':sum(len(x)>=8 and H(x,0)<len(build) and H(x,2)<len(tex) for x in areas),'areas_total':len(areas)}
+                          elif code=='B3RE':
+                              b=get('data/data_game_us.acf');p=32+1696*12;off,sz,packed=struct.unpack_from('<3I',b,p);s=U(b,8)+off;v=b[s:s+(packed or sz)];v=lz(v) if packed else v
+                              out={'outer_members':U(b,12),'member_1696_size':len(v),'declared_size':sz,'signature':v[:4].hex()}
+                              (tmp/'people.acf').write_bytes(b)
+                              (tmp/'person.acf').write_bytes(v)
+                              for i in range(U(v,12)):
+                                  off,sz,packed=struct.unpack_from('<3I',v,32+i*12)
+                                  if off==0xffffffff:continue
+                                  a=U(v,8)+off; raw=v[a:a+(packed or sz)]
+                                  (tmp/f'actor-{i}.bin').write_bytes(lz(raw) if packed else raw)
+                              if v[:4]==b'acf\0':
+                                  base,count=U(v,8),U(v,12);out['inner_members']=count;out['inner_table_valid']=32+count*12<=base<=len(v)
+                                  out['inner_entry_signatures']=dict(collections.Counter(v[base+U(v,32+i*12):base+U(v,32+i*12)+4].hex() for i in range(count) if U(v,32+i*12)!=0xffffffff))
+                              result[code]=out
+          assert 'IPKE' in result and 'B3RE' in result, 'Required ROMs not found'
+          pathlib.Path('report/world-validation.json').write_text(json.dumps(result,indent=2))
+          print(json.dumps(result,indent=2))
+          PY
+      - name: Run exact shared browser JS readers
+        run: |
+          node --input-type=module <<'JS'
+          import {readFileSync,readdirSync,writeFileSync} from 'node:fs';
+          import {join} from 'node:path';
+          import {createHash} from 'node:crypto';
+          import {landLayout,acfLayout,permissionSolid,actrHeader} from './validation/binary011.mjs';
+          const dir=join(process.env.RUNNER_TEMP,'js-probe');
+          const files=readdirSync(dir).filter(n=>/^land-\d+\.bin$/.test(n));if(files.length!==676)throw Error('Missing land files');
+          const histogram={};let blocked=0,total=0,objects=0;
+          for(const f of files){const b=readFileSync(join(dir,f)),r=landLayout(b);objects+=r.objects/48;for(let p=r.start+1;p<r.objectAt;p+=2){const n=b[p];histogram[n]=(histogram[n]||0)+1;blocked+=Number(permissionSolid(n));total++}}
+          const a=readFileSync(join(dir,'people.acf')),p=readFileSync(join(dir,'person.acf'));
+          const parse=b=>acfLayout(b.subarray(0,32),b.subarray(32),b.length),outer=parse(a),inner=parse(p);
+          const headers=inner.flatMap((r,i)=>{if(!r||r.packed)return [];const b=p.subarray(r.start,r.start+r.size);if(b.subarray(0,4).toString()!=='RTCA')return [];return [{id:i,...actrHeader(b)}]});
+          const report={shared_module_sha256:createHash('sha256').update(readFileSync('validation/binary011.mjs')).digest('hex'),lands:files.length,objects,tiles:total,blocked,permission_histogram:histogram,acf_outer:outer.length,acf_inner:inner.length,actr_headers:headers};
+          writeFileSync('report/js-world-validation.json',JSON.stringify(report,null,2));console.log(report);
+          JS
+      - name: Check actual directional tables and events
+        run: |
+          node --input-type=module <<'JS'
+          import {readFileSync,readdirSync,writeFileSync} from 'node:fs';
+          import {join} from 'node:path';
+          const dir=join(process.env.RUNNER_TEMP,'js-probe'), files=readdirSync(dir);
+          let members=[],canr=[],events=0,warps=0,people=0,errors=[];
+          for(const f of files.filter(f=>/^actor-\d+\.bin$/.test(f))){
+            const b=readFileSync(join(dir,f)),kind=b.subarray(0,4).toString();
+            const row={file:f,kind,size:b.length};members.push(row);
+            if(kind==='CANR'){let frames=[];for(let p=32;p+2<=b.length;){const command=b.readUInt16LE(p),words=command===0x9011?25:command>>>12;if(p+2+words*2>b.length)throw Error('CANR truncated');if((command&255)===1&&words>=2)frames.push({ticks:b.readUInt16LE(p+2),directions:words-1});p+=2+words*2;if(!command)break}canr.push({file:f,frames:frames.length,ticks:frames.map(x=>x.ticks),directions:frames.map(x=>x.directions)});}
+            if(kind==='RECN'){row.cells=b.readUInt16LE(24);row.mapping=b.readUInt32LE(32)&255;}
+            if(kind==='RGCN'){row.linear=b.readUInt32LE(36)===1;}
+          }
+          for(const f of files.filter(f=>/^event-\d+\.bin$/.test(f))){try{const b=readFileSync(join(dir,f));let p=0;const count=s=>{let n=b.readUInt32LE(p);p+=4;if(n>10000||p+n*s>b.length)throw Error('truncated');p+=n*s;return n};count(20);people+=count(32);warps+=count(12);events++}catch(e){errors.push(f)}}
+          const report={members,canr,events,warps,people,errors};writeFileSync('report/actor-validation.json',JSON.stringify(report,null,2));console.log(report);
+          JS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: actor-validation
+          path: report/
